@@ -1,6 +1,1 @@
-staypresent[prod]
-# Берем последнюю версию из ветки main, чтобы получить все исправления (включая фикс 4006)
-discord.py-self[voice] @ git+https://github.com/dolfies/discord.py-self.git
-PyNaCl>=1.6.0,<1.7
-davey>=0.1.0
-aiohttp<4
+discord.py[voice]>=2.7.1,<3
