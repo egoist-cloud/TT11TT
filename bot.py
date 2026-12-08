@@ -1,18 +1,15 @@
 # ====================================================
-# TT11TT — Discord боты (объединенный main.py)
+# TT11TT — Discord бот (egoist + second)
 # ====================================================
+# egoist — токен 1 (DISCORD_TOKEN_1): стоит в войсе по команде, 24/7.
+# second — токен 2 (DISCORD_TOKEN_2): сам сидит в войсе в фулл-муте и принимает
+#          команды в ЛС: `!on egoist`, `!off egoist`.
 import os
 import sys
 import asyncio
 import logging
-import random
 import time
-import string
-import traceback
-from collections import deque
-from datetime import datetime, timezone
 
-import aiohttp
 import discord
 from aiohttp import web
 
@@ -59,13 +56,11 @@ def get_env_id_list(name):
     return out
 
 TOKEN_EGOIST = get_env_str("DISCORD_TOKEN_1")
-TOKEN_EGORIK = get_env_str("DISCORD_TOKEN_2")
-TOKEN_MAIN = get_env_str("DISCORD_TOKEN_3")
-TOKEN_SECOND = get_env_str("DISCORD_TOKEN_4")
-TOKEN_THIRD = get_env_str("DISCORD_TOKEN_5")
-TOKEN_RESERVE = get_env_str("DISCORD_TOKEN_6")
+TOKEN_SECOND = get_env_str("DISCORD_TOKEN_2")
 
-MAIN_CHANNEL_ID = get_env_int("VOICE_CHANNEL_ID")
+# Канал по умолчанию: cs2red. Если VOICE_CHANNEL_ID не задан, идём сюда.
+DEFAULT_VOICE_CHANNEL_ID = 1579943728976502825
+MAIN_CHANNEL_ID = get_env_int("VOICE_CHANNEL_ID") or DEFAULT_VOICE_CHANNEL_ID
 GUILD_ID = get_env_int("GUILD_ID")
 PORT = get_env_int("PORT", 10000)
 
@@ -98,8 +93,8 @@ def _is_in_voice(client, channel_id):
 # ====================================================
 start_time = time.time()
 _shutdown_event = asyncio.Event()
-_handled_msg_ids = set()
-_handled_msg_order = deque(maxlen=2000)
+enabled = True          # режим egoist: по умолчанию стоит в канале
+watcher_egoist = None
 
 # ====================================================
 # HTTP-СЕРВЕР
@@ -118,14 +113,17 @@ async def start_web_server():
     log.info("HTTP-сервер запущен на 0.0.0.0:%d", PORT)
 
 # ====================================================
-# WATCHER (Дежурные)
+# WATCHER (egoist)
 # ====================================================
 class Watcher:
     def __init__(self, token, name):
         self.token = token
         self.name = name
         self.key = name.lower()
-        self.client = discord.Client(chunk_guilds_at_startup=False)
+        intents = discord.Intents.default()
+        intents.message_content = True
+        intents.voice_states = True
+        self.client = discord.Client(intents=intents, chunk_guilds_at_startup=False)
         self.manual_mode = False
         self.disabled = True
         self._connect_lock = asyncio.Lock()
@@ -137,6 +135,10 @@ class Watcher:
         async def on_ready():
             log.info("[%s] авторизован как %s", self.name, self.client.user)
             self._start_watchdog()
+            if enabled:
+                self.disabled = False
+                self.manual_mode = True
+                await self.connect(MAIN_CHANNEL_ID)
 
         @self.client.event
         async def on_voice_state_update(member, before, after):
@@ -172,7 +174,7 @@ class Watcher:
                 if self.client.voice_clients:
                     await self.client.voice_clients[0].disconnect(force=True)
                     await asyncio.sleep(2)
-                await channel.connect(timeout=60.0, self_deaf=False, self_mute=False)
+                await channel.connect(timeout=60.0, self_deaf=True, self_mute=True)
                 log.info("[%s] подключен к %s", self.name, channel.name)
                 return True, "Успешно"
             except Exception as e:
@@ -192,54 +194,49 @@ class Watcher:
                 await asyncio.sleep(30)
 
 # ====================================================
-# ГЛОБАЛЬНЫЕ КЛИЕНТЫ И WATCHER'Ы
+# SECOND (сидит в войсе в фулл-муте 24/7)
 # ====================================================
-watcher_egoist = None
-watcher_egorik = None
-main_client = discord.Client(chunk_guilds_at_startup=False)
-second_client = discord.Client(chunk_guilds_at_startup=False)
-third_client = discord.Client(chunk_guilds_at_startup=False)
-reserve_client = discord.Client(chunk_guilds_at_startup=False) if TOKEN_RESERVE else None
+_second_intents = discord.Intents.default()
+_second_intents.message_content = True
+_second_intents.voice_states = True
+second_client = discord.Client(intents=_second_intents, chunk_guilds_at_startup=False)
 
-# ====================================================
-# 24/7 ЛОГИКА
-# ====================================================
-async def _ensure_247_connected(client, name):
-    if not MAIN_CHANNEL_ID or not client.is_ready(): return
-    if _is_in_voice(client, MAIN_CHANNEL_ID): return
+async def _ensure_second_connected():
+    if not MAIN_CHANNEL_ID or not second_client.is_ready(): return
+    if _is_in_voice(second_client, MAIN_CHANNEL_ID): return
     try:
-        channel = client.get_channel(MAIN_CHANNEL_ID)
+        channel = second_client.get_channel(MAIN_CHANNEL_ID)
         if not channel: return
-        if client.voice_clients:
-            await client.voice_clients[0].disconnect(force=True)
+        if second_client.voice_clients:
+            await second_client.voice_clients[0].disconnect(force=True)
             await asyncio.sleep(2)
         await channel.connect(timeout=60.0, self_deaf=True, self_mute=True)
-        log.info("[%s] подключен к %s (В МУТЕ)", name.upper(), channel.name)
+        log.info("[SECOND] подключен к %s (В МУТЕ)", channel.name)
     except Exception as e:
-        log.warning("[%s] ошибка подключения: %s", name.upper(), e)
+        log.warning("[SECOND] ошибка подключения: %s", e)
 
-def _attach_247_events(name, client):
-    @client.event
+def _attach_second_events():
+    @second_client.event
     async def on_ready():
-        log.info("[%s] авторизован как %s", name.upper(), client.user)
-        await _ensure_247_connected(client, name)
-        client.loop.create_task(_watchdog_247(client, name))
+        log.info("[SECOND] авторизован как %s", second_client.user)
+        await _ensure_second_connected()
+        second_client.loop.create_task(_watchdog_second())
 
-    @client.event
+    @second_client.event
     async def on_voice_state_update(member, before, after):
         if GUILD_ID and member.guild.id != GUILD_ID: return
-        if member.id != client.user.id: return
+        if member.id != second_client.user.id: return
         if before.channel and after.channel and before.channel.id == after.channel.id: return
         if not after.channel or after.channel.id != MAIN_CHANNEL_ID:
-            log.info("[%s] вылетел из канала, переподключение...", name.upper())
+            log.info("[SECOND] вылетел из канала, переподключение...")
             await asyncio.sleep(5)
-            await _ensure_247_connected(client, name)
+            await _ensure_second_connected()
 
-async def _watchdog_247(client, name):
+async def _watchdog_second():
     while not _shutdown_event.is_set():
         await asyncio.sleep(60)
-        if client.is_ready() and not _is_in_voice(client, MAIN_CHANNEL_ID):
-            await _ensure_247_connected(client, name)
+        if second_client.is_ready() and not _is_in_voice(second_client, MAIN_CHANNEL_ID):
+            await _ensure_second_connected()
 
 # ====================================================
 # ОБРАБОТКА КОМАНД
@@ -248,31 +245,28 @@ def _is_allowed_user(message):
     return message.author.id in ALLOWED_COMMAND_USERS
 
 def _is_command_channel(message):
-    if not message.guild: return True
+    if message.guild is None: return True          # ЛС от вас
+    if message.channel.id == MAIN_CHANNEL_ID: return True  # текстовый чат самого войса
     return ALLOW_COMMANDS_IN_GUILD
 
-def _should_defer_to_watcher(bound_client):
-    """24/7-боты уступают, ТОЛЬКО если дежурный РЕАЛЬНО в голосе."""
-    if bound_client in (main_client, second_client, third_client, reserve_client):
-        for w in (watcher_egoist, watcher_egorik):
-            if w and w.client.is_ready() and _is_in_voice(w.client, MAIN_CHANNEL_ID):
-                return True
-    return False
-
-async def _set_watcher_enabled(w, enabled):
-    if enabled:
+async def _set_watcher_enabled(target, value):
+    global enabled
+    if target is None: return False, "не настроен (нет токена)"
+    if value:
         if not MAIN_CHANNEL_ID: return False, "не задан VOICE_CHANNEL_ID"
-        if not w.client.is_ready(): return False, "ещё не авторизован"
-        w.disabled = False
-        w.manual_mode = True
-        ok, msg = await w.connect(MAIN_CHANNEL_ID)
+        if not target.client.is_ready(): return False, "ещё не авторизован"
+        enabled = True
+        target.disabled = False
+        target.manual_mode = True
+        ok, msg = await target.connect(MAIN_CHANNEL_ID)
         if not ok:
-            w.manual_mode = False
-            w.disabled = True
+            target.manual_mode = False
+            target.disabled = True
         return ok, msg
-    w.manual_mode = False
-    w.disabled = True
-    await w.disconnect()
+    enabled = False
+    target.manual_mode = False
+    target.disabled = True
+    await target.disconnect()
     return True, "выключен"
 
 def _on_msg(bound_client):
@@ -283,58 +277,40 @@ def _on_msg(bound_client):
         if not content.startswith("!"): return
         if not _is_command_channel(message) or not _is_allowed_user(message):
             return
-        if _should_defer_to_watcher(bound_client):
-            return
-        if message.id in _handled_msg_ids:
-            return
-        _handled_msg_ids.add(message.id)
-        if len(_handled_msg_ids) > 2000:
-            _handled_msg_ids.pop()
 
         parts = content.lower().split()
         cmd = parts[0]
 
-        if len(parts) >= 2 and parts[1] in ("egoist", "egorik"):
-            target = parts[1]
-            w = watcher_egoist if target == "egoist" else watcher_egorik
-            if not w:
-                await message.channel.send(f"⚠️ Дежурный `{target}` не настроен.")
+        if cmd in ("!on", "!off", "!вкл", "!выкл"):
+            turn_on = cmd in ("!on", "!вкл")
+            if len(parts) >= 2 and parts[1] != "egoist":
+                await message.channel.send(f"⚠️ Дежурный `{parts[1]}` не настроен. Есть только `egoist`.")
                 return
-            enabled = cmd in ("!on", "!вкл")
-            ok, msg = await _set_watcher_enabled(w, enabled)
-            if enabled:
-                await message.channel.send(f"✅ {target} вкл ({msg})." if ok else f"❌ Ошибка: {msg}")
+            ok, msg = await _set_watcher_enabled(watcher_egoist, turn_on)
+            if turn_on:
+                await message.channel.send(f"✅ egoist вкл ({msg})." if ok else f"❌ Ошибка: {msg}")
             else:
-                await message.channel.send(f"⚙️ {target} {msg}." if ok else f"❌ Ошибка: {msg}")
-            return
-
-        if cmd == "!all" and len(parts) >= 2:
-            enabled = parts[1] == "on"
-            results = []
-            for w in (watcher_egoist, watcher_egorik):
-                if not w: results.append("• нет токена"); continue
-                ok, msg = await _set_watcher_enabled(w, enabled)
-                results.append(f"• {w.key}: {'✅' if ok else '❌'} {msg}")
-            await message.channel.send(("✅ Все включены.\n" if enabled else "⛔ Все выключены.\n") + "\n".join(results))
+                await message.channel.send(f"⚙️ egoist {msg}." if ok else f"❌ Ошибка: {msg}")
             return
 
         if cmd == "!panel":
             lines = [f"📊 **Панель** | Uptime: {fmt_uptime()}"]
-            for name, c in (("MAIN", main_client), ("SECOND", second_client), ("THIRD", third_client)):
-                lines.append(f"• {name}: {'🟢' if c.is_ready() else '🔴'}")
-            if reserve_client: lines.append(f"• RESERVE: {'🟢' if reserve_client.is_ready() else '🔴'}")
-            for w in (watcher_egoist, watcher_egorik):
-                if w: lines.append(f"• {w.name}: {'🟢' if w.client.is_ready() else '🔴'} (voice={_is_in_voice(w.client, MAIN_CHANNEL_ID)})")
+            lines.append(f"• SECOND: {'🟢' if bound_client.is_ready() else '🔴'} (voice={_is_in_voice(bound_client, MAIN_CHANNEL_ID)})")
+            if watcher_egoist:
+                lines.append(f"• EGOIST: {'🟢' if watcher_egoist.client.is_ready() else '🔴'}")
+                lines.append(f"• режим egoist: {'включён' if enabled else 'выключен'}")
+                lines.append(f"• egoist voice={_is_in_voice(watcher_egoist.client, MAIN_CHANNEL_ID)}")
             await message.channel.send("\n".join(lines)); return
 
         if cmd == "!ping":
             lines = ["🏓 Ping"]
-            for name, c in (("MAIN", main_client), ("SECOND", second_client), ("THIRD", third_client)):
-                if c.is_ready(): lines.append(f"• {name}: {c.latency*1000:.0f}ms")
+            if bound_client.is_ready(): lines.append(f"• SECOND: {bound_client.latency*1000:.0f}ms")
+            if watcher_egoist and watcher_egoist.client.is_ready():
+                lines.append(f"• EGOIST: {watcher_egoist.client.latency*1000:.0f}ms")
             await message.channel.send("\n".join(lines)); return
 
         if cmd == "!help":
-            await message.channel.send("`!on/!off egoist|egorik`\n`!all on|off`\n`!panel`, `!ping`")
+            await message.channel.send("`!on egoist`\n`!off egoist`\n`!panel`, `!ping`")
             return
     return on_message
 
@@ -342,35 +318,25 @@ def _on_msg(bound_client):
 # ЗАПУСК
 # ====================================================
 async def main():
-    global watcher_egoist, watcher_egorik
+    global watcher_egoist
     log.info("="*50)
     log.info("TT11TT запуск | VOICE_CHANNEL_ID=%s | GUILD_ID=%s", MAIN_CHANNEL_ID, GUILD_ID)
     log.info("Голос (PyNaCl): %s", "ОК" if _voice_supported() else "НЕТ!")
+    log.info("egoist: %s | second: %s", "токен есть" if TOKEN_EGOIST else "нет токена",
+             "токен есть" if TOKEN_SECOND else "нет токена")
     log.info("="*50)
 
-    watcher_egoist = Watcher(TOKEN_EGOIST, "Egoist") if TOKEN_EGOIST else None
-    watcher_egorik = Watcher(TOKEN_EGORIK, "Egorik") if TOKEN_EGORIK else None
+    if TOKEN_EGOIST:
+        watcher_egoist = Watcher(TOKEN_EGOIST, "Egoist")
 
-    if watcher_egoist: watcher_egoist.client.event(_on_msg(watcher_egoist.client))
-    if watcher_egorik: watcher_egorik.client.event(_on_msg(watcher_egorik.client))
-
-    main_client.event(_on_msg(main_client))
     second_client.event(_on_msg(second_client))
-    third_client.event(_on_msg(third_client))
-    if reserve_client: reserve_client.event(_on_msg(reserve_client))
-
-    _attach_247_events("main", main_client)
-    _attach_247_events("second", second_client)
-    _attach_247_events("third", third_client)
-    if reserve_client: _attach_247_events("reserve", reserve_client)
+    _attach_second_events()
+    if watcher_egoist:
+        watcher_egoist.client.event(_on_msg(watcher_egoist.client))
 
     tasks = [start_web_server()]
-    if TOKEN_MAIN: tasks.append(main_client.start(TOKEN_MAIN))
     if TOKEN_SECOND: tasks.append(second_client.start(TOKEN_SECOND))
-    if TOKEN_THIRD: tasks.append(third_client.start(TOKEN_THIRD))
-    if TOKEN_RESERVE and reserve_client: tasks.append(reserve_client.start(TOKEN_RESERVE))
     if watcher_egoist: tasks.append(watcher_egoist.start())
-    if watcher_egorik: tasks.append(watcher_egorik.start())
 
     await asyncio.gather(*tasks, return_exceptions=True)
 
